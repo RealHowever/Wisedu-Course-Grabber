@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::site::SiteConfig;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Prefs {
     pub username: String,
     pub password: String,
+    pub site: SiteConfig,
     pub only_selectable: bool,
     pub only_available: bool,
     #[serde(alias = "select_when_available")]

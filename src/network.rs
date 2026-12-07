@@ -14,10 +14,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const VPN_PORTAL: &str = "https://vpn.neuedu.com";
-pub const XK_ORIGIN: &str = "https://xk.neusoft.edu.cn";
-pub const XK_LOGIN: &str = "https://xk.neusoft.edu.cn/xsxk/profile/index.html";
-pub const VPN_GUIDANCE: &str = "选课网关要求本程序完成 VPN 验证（不代表 aTrust 没有连接）。\n如果普通浏览器能访问，请点击“VPN 浏览器授权”，在独立窗口完成学校认证，再点击窗口中的“完成授权并检测”。\n仅打开外部浏览器不会把认证状态传给本程序；校内也可直接连接校园网后重试。";
+use crate::site;
 
 // Only the dedicated authorization window supplies these host-scoped cookies.
 // They are never written to preferences, logs, command-line arguments or disk.
@@ -70,7 +67,8 @@ pub fn session_jar(cookies: &[SessionCookie]) -> Result<Arc<Jar>> {
 }
 
 pub fn add_session_cookie(jar: &Jar, cookie: &SessionCookie) -> Result<()> {
-    jar.add_cookie_str(&cookie.header()?, &Url::parse(XK_ORIGIN)?);
+    let origin = site::current().xk_origin;
+    jar.add_cookie_str(&cookie.header()?, &Url::parse(&origin)?);
     Ok(())
 }
 
@@ -93,17 +91,26 @@ pub fn install_session(cookies: Vec<SessionCookie>) -> Result<()> {
 #[derive(Debug)]
 pub struct VpnRequired;
 
+pub fn vpn_guidance() -> String {
+    let config = site::current();
+    let portal = if config.vpn_portal.is_empty() {
+        "（未配置校园网认证地址）".to_owned()
+    } else {
+        config.vpn_portal.clone()
+    };
+    format!(
+        "选课网关要求本程序完成 VPN 验证（不代表 aTrust 没有连接）。\n如果普通浏览器能访问，请点击“VPN 浏览器授权”，在独立窗口完成学校认证，再点击窗口中的“完成授权并检测”。\n认证入口：{portal}\n选课系统：{}\n仅打开外部浏览器不会把认证状态传给本程序；校内也可直接连接校园网后重试。",
+        config.login_url()
+    )
+}
+
 impl fmt::Display for VpnRequired {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(VPN_GUIDANCE)
+        f.write_str(&vpn_guidance())
     }
 }
 
 impl std::error::Error for VpnRequired {}
-
-pub fn is_vpn_url(url: &Url) -> bool {
-    url.host_str() == Some("vpn.neuedu.com")
-}
 
 #[cfg(test)]
 pub fn build_client() -> Result<Client> {
@@ -144,7 +151,7 @@ pub fn send_checked(request: RequestBuilder, stage: &str) -> Result<Response> {
         .get(LOCATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|location| response.url().join(location).ok());
-    if is_vpn_url(response.url()) || destination.as_ref().is_some_and(is_vpn_url) {
+    if site::is_vpn_url(response.url()) || destination.as_ref().is_some_and(site::is_vpn_url) {
         return Err(VpnRequired.into());
     }
     if response.status().is_redirection() {
@@ -173,6 +180,7 @@ impl CheckedRequest for RequestBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::site::{DEFAULT_API_PREFIX, DEFAULT_LOGIN_PATH, DEFAULT_XK_ORIGIN};
     use reqwest::cookie::CookieStore;
     use std::{
         io::{BufRead, BufReader, Read, Write},
@@ -284,10 +292,10 @@ mod tests {
 
     #[test]
     fn vpn_host_matching_is_exact() {
-        assert!(is_vpn_url(
+        assert!(site::is_vpn_url(
             &Url::parse("https://vpn.neuedu.com:4443/verify").unwrap()
         ));
-        assert!(!is_vpn_url(
+        assert!(!site::is_vpn_url(
             &Url::parse("https://vpn.neuedu.com.example.com/").unwrap()
         ));
     }
@@ -309,7 +317,8 @@ mod tests {
             },
         )
         .unwrap();
-        let header = jar.cookies(&Url::parse(XK_LOGIN).unwrap()).unwrap();
+        let login = format!("{DEFAULT_XK_ORIGIN}{DEFAULT_API_PREFIX}{DEFAULT_LOGIN_PATH}");
+        let header = jar.cookies(&Url::parse(&login).unwrap()).unwrap();
         let header = header.to_str().unwrap();
         assert!(header.contains("vpn_session=dummy-vpn"));
         assert!(header.contains("Authorization=dummy-course"));
@@ -331,10 +340,13 @@ mod tests {
         }])
         .unwrap();
         assert!(
-            jar.cookies(&Url::parse(&format!("{XK_ORIGIN}/xsxk/auth/captcha")).unwrap())
+            jar.cookies(&Url::parse(&format!("{DEFAULT_XK_ORIGIN}/xsxk/auth/captcha")).unwrap())
                 .is_some()
         );
-        assert!(jar.cookies(&Url::parse(XK_LOGIN).unwrap()).is_none());
+        assert!(
+            jar.cookies(&Url::parse(&format!("{DEFAULT_XK_ORIGIN}{DEFAULT_API_PREFIX}{DEFAULT_LOGIN_PATH}")).unwrap())
+                .is_none()
+        );
     }
 
     #[test]

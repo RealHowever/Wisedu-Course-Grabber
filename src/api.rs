@@ -18,9 +18,9 @@ use crate::{
     model::{Batch, Course},
     network::{self, CheckedRequest, VpnRequired, build_client_with_jar, current_session_jar},
     ocr::recognize_captcha,
+    site,
 };
 
-const DEFAULT_HOST: &str = "https://xk.neusoft.edu.cn";
 const DEFAULT_AES_KEY: &str = "MWMqg2tPcDkxcm11";
 
 type Aes128EcbEnc = Encryptor<Aes128>;
@@ -56,7 +56,9 @@ impl StdError for SessionExpired {}
 
 fn looks_like_login_page(text: &str, final_url: &reqwest::Url) -> bool {
     let lower = text.to_ascii_lowercase();
-    final_url.path() == "/xsxk/profile/index.html"
+    let config = site::current();
+    let login_path = format!("{}{}", config.api_prefix.trim_end_matches('/'), config.login_path);
+    final_url.path() == login_path
         || lower.contains("loginvue")
         || lower.contains("loginform")
         || (lower.contains("type=\"password\"") && text.contains("登录"))
@@ -91,7 +93,11 @@ fn parse_api_body(
         return Ok(body);
     }
     let lower = text.to_ascii_lowercase();
-    if lower.contains("vpn.neuedu.com") {
+    let config = site::current();
+    if config
+        .vpn_host()
+        .is_some_and(|host| lower.contains(&host))
+    {
         return Err(VpnRequired.into());
     }
     if looks_like_login_page(text, final_url) {
@@ -135,24 +141,20 @@ fn parse_api_body(
         )
     };
     // Never include raw HTML, arbitrary titles, query parameters or URL secrets.
-    let host = if final_url.host_str() == Some("xk.neusoft.edu.cn") {
-        "xk.neusoft.edu.cn"
+    let xk_host = config.xk_host();
+    let host = if final_url.host_str() == Some(xk_host.as_str()) {
+        xk_host.as_str()
     } else {
         "其他站点"
     };
-    let path = match final_url.path() {
-        "/xsxk/profile/index.html"
-        | "/xsxk/auth/captcha"
-        | "/xsxk/auth/login"
-        | "/xsxk/elective/user"
-        | "/xsxk/elective/grablessons"
-        | "/xsxk/elective/clazz/list"
-        | "/xsxk/elective/clazz/add"
-        | "/xsxk/elective/clazz/del"
-        | "/xsxk/web/now"
-        | "/xsxk/error"
-        | "/error" => final_url.path(),
-        _ => "/[其他路径已隐藏]",
+    let path = if config
+        .known_api_paths()
+        .iter()
+        .any(|known| known.as_str() == final_url.path())
+    {
+        final_url.path()
+    } else {
+        "/[其他路径已隐藏]"
     };
     bail!(
         "{stage}响应异常：HTTP {status}；类型={kind}；最终地址={host}{path}；响应长度={} 字节。{guidance}。本次提交结果未确认，请先核对已选课程。",
@@ -214,9 +216,10 @@ impl ApiClient {
     }
 
     fn with_jar(cookie_jar: Arc<Jar>) -> Result<Self> {
-        let host = DEFAULT_HOST.to_owned();
-        let api = format!("{host}/xsxk");
-        let profile = format!("{api}/profile");
+        let config = site::current();
+        let host = config.xk_origin.clone();
+        let api = config.api_base();
+        let profile = config.api_url("profile");
         let client = build_client_with_jar(cookie_jar.clone())?;
         Ok(Self {
             client,

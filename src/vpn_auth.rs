@@ -1,10 +1,16 @@
-//! Interactive VPN sign-in in an isolated WebView2, never the user's browser profile.
+//! 校园网认证：在隔离的 WebView2 中完成学校认证，只导出选课站点的会话。
+//!
+//! 认证入口、选课站点和目录索引全部来自 [`crate::site::SiteConfig`]，
+//! 不再硬编码某一所学校。
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::network::{SessionCookie, XK_LOGIN, XK_ORIGIN};
+use crate::{
+    network::SessionCookie,
+    site::{self, SiteConfig},
+};
 
-const CHANNEL_HELLO: &str = "DNUI_VPN_AUTH_V1\n";
+const CHANNEL_HELLO: &str = "WISEDU_SITE_AUTH_V1\n";
 const MAX_REPLY: u64 = 128 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -13,24 +19,44 @@ struct AuthReply {
     error: Option<String>,
 }
 
-pub fn is_xk_page(address: &str) -> bool {
-    reqwest::Url::parse(address).is_ok_and(|url| {
-        url.origin().ascii_serialization() == XK_ORIGIN && url.path().starts_with("/xsxk/")
-    })
+fn is_xk_page_for(config: &SiteConfig, address: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(address) else {
+        return false;
+    };
+    if url.origin().ascii_serialization() != config.xk_origin {
+        return false;
+    }
+    let prefix = config.api_prefix.trim_end_matches('/');
+    prefix.is_empty() || url.path() == prefix || url.path().starts_with(&format!("{prefix}/"))
 }
 
-fn allowed_navigation(address: &str) -> bool {
+fn is_xk_page(address: &str) -> bool {
+    is_xk_page_for(&site::current(), address)
+}
+
+fn allowed_navigation_for(config: &SiteConfig, address: &str) -> bool {
     reqwest::Url::parse(address).is_ok_and(|url| {
         url.scheme() == "https"
             && url.username().is_empty()
             && url.password().is_none()
-            && url.host_str().is_some_and(|host| {
-                host == "neusoft.edu.cn"
-                    || host.ends_with(".neusoft.edu.cn")
-                    || host == "neuedu.com"
-                    || host.ends_with(".neuedu.com")
-            })
+            && url
+                .host_str()
+                .is_some_and(|host| config.allows_auth_host(host))
     })
+}
+
+fn allowed_navigation(address: &str) -> bool {
+    allowed_navigation_for(&site::current(), address)
+}
+
+/// 生成注入授权窗口的脚本，把配置中的站点地址传给页面。
+fn auth_script(config: &SiteConfig) -> String {
+    let quote = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+    include_str!("vpn_auth.js")
+        .replace("__SITE_NAME_JSON__", &quote(&config.name))
+        .replace("__LOGIN_URL_JSON__", &quote(&config.login_url()))
+        .replace("__XK_ORIGIN_JSON__", &quote(&config.xk_origin))
+        .replace("__API_PREFIX_JSON__", &quote(&config.api_prefix))
 }
 
 fn decode_reply(bytes: &[u8]) -> Result<Vec<SessionCookie>> {
@@ -150,6 +176,7 @@ mod window {
         window: Option<Window>,
         proxy: EventLoopProxy<AuthEvent>,
         result: Option<Result<Vec<SessionCookie>>>,
+        config: SiteConfig,
     }
 
     impl ApplicationHandler<AuthEvent> for AuthWindow {
@@ -161,9 +188,10 @@ mod window {
                 let window = event_loop
                     .create_window(
                         Window::default_attributes()
-                            .with_title(
-                                "VPN 授权：请完成学校登录，返回选课页后点击“完成授权并检测”",
-                            )
+                            .with_title(format!(
+                                "校园网认证 — {} — 完成后点击页面底部按钮",
+                                self.config.name
+                            ))
                             .with_inner_size(LogicalSize::new(1100.0, 800.0)),
                     )
                     .map_err(|_| anyhow::anyhow!("无法创建 VPN 授权窗口"))?;
@@ -174,14 +202,15 @@ mod window {
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(std::env::temp_dir)
                     .join("DNUI-XK")
-                    .join("vpn-webview");
+                    .join("site-auth-webview");
                 let mut context = WebContext::new(Some(profile));
+                let script = auth_script(&self.config);
                 let view = WebViewBuilder::new_with_web_context(&mut context)
                     // Keep the browser's security defaults (including SmartScreen).
                     .with_additional_browser_args("")
                     .with_incognito(true)
-                    .with_url(XK_LOGIN)
-                    .with_initialization_script(include_str!("vpn_auth.js"))
+                    .with_url(self.config.auth_start_url())
+                    .with_initialization_script(script.clone())
                     .with_navigation_handler(|url| allowed_navigation(&url))
                     .with_new_window_req_handler(move |url, _| {
                         if allowed_navigation(&url) {
@@ -195,7 +224,7 @@ mod window {
                         }
                     })
                     .with_ipc_handler(move |request| {
-                        if request.body() == "dnui-complete-vpn-auth"
+                        if request.body() == "wisedu-complete-site-auth"
                             && is_xk_page(&request.uri().to_string())
                         {
                             let _ = ipc_proxy.send_event(AuthEvent::Export);
@@ -230,7 +259,7 @@ mod window {
                     if let (Some(window), Ok(url)) = (&self.window, reqwest::Url::parse(&url)) {
                         // Do not put signed gateway query parameters in the title.
                         window.set_title(&format!(
-                            "VPN 授权 — {} — 完成后点击页面底部按钮",
+                            "校园网认证 — {} — 完成后点击页面底部按钮",
                             url.origin().ascii_serialization()
                         ));
                     }
@@ -242,20 +271,10 @@ mod window {
                     let result = (|| {
                         let mut cookies = BTreeMap::new();
                         // HttpOnly/path-scoped cookies are read through the browser's
-                        // supported API, only for the XK resources used by this app.
-                        for path in [
-                            "/xsxk/profile/index.html",
-                            "/xsxk/auth/captcha",
-                            "/xsxk/auth/login",
-                            "/xsxk/elective/user",
-                            "/xsxk/elective/grablessons",
-                            "/xsxk/elective/clazz/list",
-                            "/xsxk/elective/clazz/add",
-                            "/xsxk/elective/clazz/del",
-                            "/xsxk/web/now",
-                        ] {
+                        // supported API, only for the course-site resources used here.
+                        for path in self.config.known_api_paths() {
                             for cookie in view
-                                .cookies_for_url(&format!("{XK_ORIGIN}{path}"))
+                                .cookies_for_url(&format!("{}{path}", self.config.xk_origin))
                                 .map_err(|_| anyhow::anyhow!("读取选课站点授权会话失败"))?
                             {
                                 let entry = SessionCookie {
@@ -290,6 +309,7 @@ mod window {
             view: None,
             proxy: event_loop.create_proxy(),
             result: None,
+            config: site::current(),
         };
         event_loop
             .run_app(&mut app)
@@ -305,35 +325,65 @@ mod window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::site::SiteConfig;
 
     #[test]
-    fn only_school_https_navigation_is_allowed() {
-        assert!(allowed_navigation(XK_LOGIN));
-        assert!(allowed_navigation(
+    fn only_configured_school_https_navigation_is_allowed() {
+        let config = SiteConfig::default();
+        assert!(allowed_navigation_for(&config, &config.login_url()));
+        assert!(allowed_navigation_for(
+            &config,
             "https://vpn.neuedu.com:4443/controller/v1/public/verify"
         ));
-        assert!(allowed_navigation("https://cas.neusoft.edu.cn/login"));
+        assert!(allowed_navigation_for(&config, "https://cas.neusoft.edu.cn/login"));
         for url in [
             "http://xk.neusoft.edu.cn/",
             "https://vpn.neuedu.com.evil.test/",
             "file:///C:/data",
             "https://user@xk.neusoft.edu.cn/",
         ] {
-            assert!(!allowed_navigation(url));
+            assert!(!allowed_navigation_for(&config, url));
         }
     }
 
     #[test]
     fn ipc_cannot_export_from_vpn_or_foreign_origin() {
-        assert!(is_xk_page(XK_LOGIN));
+        let config = SiteConfig::default();
+        assert!(is_xk_page_for(&config, &config.login_url()));
         for url in [
             "https://vpn.neuedu.com/xsxk/",
             "https://xk.neusoft.edu.cn:4443/xsxk/",
             "http://xk.neusoft.edu.cn/xsxk/",
             "https://xk.neusoft.edu.cn.evil.test/xsxk/",
         ] {
-            assert!(!is_xk_page(url));
+            assert!(!is_xk_page_for(&config, url));
         }
+    }
+
+    #[test]
+    fn custom_site_uses_its_own_prefix_and_login_page() {
+        let config = SiteConfig {
+            name: "示例大学".to_owned(),
+            vpn_portal: "https://vpn.example.edu.cn".to_owned(),
+            xk_origin: "https://jw.example.edu.cn".to_owned(),
+            api_prefix: "/jwxt".to_owned(),
+            login_path: "/login/index.html".to_owned(),
+            auth_domains: "example.edu.cn".to_owned(),
+        }
+        .normalized()
+        .unwrap();
+        assert!(is_xk_page_for(&config, &config.login_url()));
+        assert!(!is_xk_page_for(
+            &config,
+            "https://jw.example.edu.cn/xsxk/profile/index.html"
+        ));
+        assert!(allowed_navigation_for(
+            &config,
+            "https://sso.example.edu.cn/login"
+        ));
+        let script = auth_script(&config);
+        assert!(script.contains("https://jw.example.edu.cn/jwxt/login/index.html"));
+        assert!(script.contains("/jwxt"));
     }
 
     #[test]
@@ -359,6 +409,7 @@ mod tests {
         let window = event_loop
             .create_window(Window::default_attributes().with_visible(false))
             .unwrap();
+        let config = SiteConfig::default();
         let profile = std::env::var_os("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
@@ -371,14 +422,16 @@ mod tests {
             .with_html("<html><body>Offline WebView2 test</body></html>")
             .build(&window)
             .unwrap();
+        let cookie_domain = config.xk_host();
         let cookie = wry::cookie::Cookie::build(("dnui_smoke_test", "not-a-real-session"))
-            .domain("xk.neusoft.edu.cn")
+            .domain(cookie_domain.as_str())
             .path("/")
             .secure(true)
             .http_only(true)
             .build();
         view.set_cookie(&cookie).unwrap();
-        let cookies = view.cookies_for_url(XK_LOGIN).unwrap();
+        let login = config.login_url();
+        let cookies = view.cookies_for_url(&login).unwrap();
         assert!(
             cookies
                 .iter()
@@ -396,7 +449,7 @@ mod tests {
         // change to become observable rather than assuming a synchronous API.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            if view.cookies_for_url(XK_LOGIN).unwrap().is_empty() {
+            if view.cookies_for_url(&login).unwrap().is_empty() {
                 break;
             }
             assert!(

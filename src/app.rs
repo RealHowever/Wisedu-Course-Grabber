@@ -19,7 +19,8 @@ use serde_json::Value;
 use crate::{
     api::{ApiClient, LoginSession, SessionExpired},
     model::{Batch, Course, Prefs},
-    network::{VPN_GUIDANCE, VPN_PORTAL, VpnRequired},
+    network::{VpnRequired, vpn_guidance},
+    site::{self, SiteConfig},
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -52,6 +53,7 @@ enum WorkerEvent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlPage {
     Account,
+    Site,
     Courses,
     Task,
     Advanced,
@@ -195,15 +197,24 @@ impl XkApp {
         style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(5);
         cc.egui_ctx.set_style_of(egui::Theme::Light, style);
         let prefs_path = app_file("xk-rust-prefs.json");
-        let prefs = fs::read_to_string(&prefs_path)
+        let mut prefs = fs::read_to_string(&prefs_path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_else(Prefs::with_defaults);
+        let mut status = "请输入学号和密码".to_owned();
+        match site::install(prefs.site.clone()) {
+            Ok(()) => prefs.site = site::current(),
+            Err(error) => {
+                prefs.site = SiteConfig::default();
+                let _ = site::install(prefs.site.clone());
+                status = format!("站点配置无效，已恢复默认：{error:#}");
+            }
+        }
         let (tx, rx) = unbounded();
         Self {
             prefs,
             prefs_path,
-            status: "请输入学号和密码".to_owned(),
+            status,
             busy: false,
             tx,
             rx,
@@ -231,6 +242,32 @@ impl XkApp {
         if let Ok(text) = serde_json::to_string_pretty(&self.prefs) {
             let _ = fs::write(&self.prefs_path, text);
         }
+    }
+
+    fn apply_site(&mut self) {
+        match site::install(self.prefs.site.clone()) {
+            Ok(()) => {
+                self.prefs.site = site::current();
+                self.save_prefs();
+                self.login_session = None;
+                self.batches.clear();
+                self.batch_dialog = false;
+                self.current_batch = None;
+                self.courses.clear();
+                self.total = 0;
+                self.selected_courses.clear();
+                self.vpn_required = false;
+                self.status = "站点配置已应用，请重新登录并抓取课程".to_owned();
+            }
+            Err(error) => {
+                self.result_dialog = Some(format!("站点配置无效，未应用：{error:#}"));
+            }
+        }
+    }
+
+    fn reset_site(&mut self) {
+        self.prefs.site = SiteConfig::default();
+        self.apply_site();
     }
 
     fn login(&mut self) {
@@ -917,6 +954,7 @@ impl XkApp {
         ui.horizontal(|ui| {
             for (page, title) in [
                 (ControlPage::Account, "账号与网络"),
+                (ControlPage::Site, "站点配置"),
                 (ControlPage::Courses, "课程筛选"),
                 (ControlPage::Task, "抢课任务"),
                 (ControlPage::Advanced, "高级设置"),
@@ -927,6 +965,7 @@ impl XkApp {
         ui.separator();
         match self.control_page {
             ControlPage::Account => self.render_account_page(ui),
+            ControlPage::Site => self.render_site_page(ui),
             ControlPage::Courses => self.render_course_page(ui),
             ControlPage::Task => self.render_task_page(ui),
             ControlPage::Advanced => self.render_advanced_page(ui),
@@ -978,11 +1017,103 @@ impl XkApp {
             {
                 self.authorize_vpn();
             }
-            ui.hyperlink_to("打开校园 VPN", VPN_PORTAL);
+            let config = site::current();
+            if config.vpn_portal.is_empty() {
+                ui.hyperlink_to("打开选课系统", config.login_url());
+            } else {
+                ui.hyperlink_to("打开校园 VPN", &config.vpn_portal);
+            }
         });
         if self.vpn_required {
-            ui.colored_label(egui::Color32::from_rgb(160, 70, 0), VPN_GUIDANCE);
+            ui.colored_label(egui::Color32::from_rgb(160, 70, 0), vpn_guidance());
         }
+    }
+
+    fn render_site_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            "校园网认证与教务选课系统已经分离配置：换学校时只需修改本页，不必重新编译。\n\
+             地址必须使用 https；目录和登录页均相对于选课系统地址填写。",
+        );
+        ui.add_space(4.0);
+        egui::Grid::new("site-settings")
+            .num_columns(2)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("学校/站点名称");
+                ui.add_sized(
+                    [440.0, 30.0],
+                    egui::TextEdit::singleline(&mut self.prefs.site.name)
+                        .hint_text("例如：大连东软信息学院"),
+                );
+                ui.end_row();
+
+                ui.label("校园网认证入口");
+                ui.add_sized(
+                    [440.0, 30.0],
+                    egui::TextEdit::singleline(&mut self.prefs.site.vpn_portal)
+                        .hint_text("https://vpn.example.edu.cn（可留空）"),
+                );
+                ui.end_row();
+
+                ui.label("抢课系统地址");
+                ui.add_sized(
+                    [440.0, 30.0],
+                    egui::TextEdit::singleline(&mut self.prefs.site.xk_origin)
+                        .hint_text("https://xk.example.edu.cn"),
+                );
+                ui.end_row();
+
+                ui.label("抢课系统目录");
+                ui.add_sized(
+                    [440.0, 30.0],
+                    egui::TextEdit::singleline(&mut self.prefs.site.api_prefix)
+                        .hint_text("/xsxk（根目录填 /）"),
+                );
+                ui.end_row();
+
+                ui.label("登录页路径");
+                ui.add_sized(
+                    [440.0, 30.0],
+                    egui::TextEdit::singleline(&mut self.prefs.site.login_path)
+                        .hint_text("/profile/index.html"),
+                );
+                ui.end_row();
+
+                ui.label("认证窗口允许域名");
+                ui.add_sized(
+                    [440.0, 30.0],
+                    egui::TextEdit::singleline(&mut self.prefs.site.auth_domains)
+                        .hint_text("example.edu.cn, cas.example.edu.cn"),
+                );
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.label(format!(
+            "接口根地址：{}　登录页：{}",
+            self.prefs.site.api_base(),
+            self.prefs.site.login_url()
+        ));
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy && !self.rob_running,
+                    egui::Button::new("保存并应用"),
+                )
+                .clicked()
+            {
+                self.apply_site();
+            }
+            if ui
+                .add_enabled(
+                    !self.busy && !self.rob_running,
+                    egui::Button::new("恢复 DNUI 默认"),
+                )
+                .clicked()
+            {
+                self.reset_site();
+            }
+            ui.hyperlink_to("打开选课系统", site::current().login_url());
+        });
     }
 
     fn render_course_page(&mut self, ui: &mut egui::Ui) {
@@ -1323,7 +1454,7 @@ impl eframe::App for XkApp {
                 .inner_margin(16.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.heading("DNUI 选课助手");
+                        ui.heading(format!("{} 选课助手", site::current().name));
                         ui.separator();
                         ui.label(if self.rob_running {
                             "任务运行中"
